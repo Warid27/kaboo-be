@@ -1,0 +1,24 @@
+{
+  "name": "kaboo-api",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "test": "vitest run",
+    "test:wire": "vitest run --config vitest.wire.config.ts",
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "hono": "^4.6.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "@cloudflare/vitest-pool-workers": "latest",
+    "wrangler": "latest",
+    "vitest": "latest",
+    "@types/bun": "latest",
+    "typescript": "latest"
+  }
+}

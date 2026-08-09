@@ -1,0 +1,20 @@
+name = "kaboo-api"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+route = "kaboo-api.warid.web.id/*"
+
+[[d1_databases]]
+binding = "KABOO_DB"
+database_name = "kaboo-db"
+database_id = "placeholder-replace-with-real-id"
+
+[[durable_objects.bindings]]
+name = "GAME_ROOM"
+class_name = "GameRoom"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["GameRoom"]
+
+[vars]
+ENVIRONMENT = "production"
