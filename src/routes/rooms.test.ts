@@ -37,7 +37,7 @@ describe('Room endpoints', () => {
       body: JSON.stringify({}),
     }, env);
     expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = (await res.json()) as any;
     expect(body.room.code).toMatch(/^[A-Z2-9]{6}$/);
     expect(body.room.host).toBeDefined();
     expect(body.room.status).toBe('lobby');
@@ -53,7 +53,7 @@ describe('Room endpoints', () => {
       headers: { Cookie: `${COOKIE}=${cookie1}` },
     }, env);
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as any;
     expect(body.rooms.length).toBe(1);
   });
 
@@ -63,7 +63,7 @@ describe('Room endpoints', () => {
       headers: { 'Content-Type': 'application/json', Cookie: `${COOKIE}=${cookie1}` },
       body: JSON.stringify({}),
     }, env);
-    const { room } = await createRes.json();
+    const { room } = (await createRes.json()) as { room: { code: string } };
 
     const joinRes = await app.request('/rooms/join', {
       method: 'POST',
@@ -71,7 +71,7 @@ describe('Room endpoints', () => {
       body: JSON.stringify({ code: room.code }),
     }, env);
     expect(joinRes.status).toBe(200);
-    const body = await joinRes.json();
+    const body = (await joinRes.json()) as any;
     expect(body.room.players.length).toBe(2);
   });
 
@@ -90,7 +90,7 @@ describe('Room endpoints', () => {
       headers: { 'Content-Type': 'application/json', Cookie: `${COOKIE}=${cookie1}` },
       body: JSON.stringify({}),
     }, env);
-    const { room } = await createRes.json();
+    const { room } = (await createRes.json()) as { room: { code: string } };
 
     await app.request('/rooms/join', {
       method: 'POST',
@@ -111,7 +111,7 @@ describe('Room endpoints', () => {
       headers: { 'Content-Type': 'application/json', Cookie: `${COOKIE}=${cookie1}` },
       body: JSON.stringify({}),
     }, env);
-    const { room } = await createRes.json();
+    const { room } = (await createRes.json()) as { room: { code: string } };
 
     const startRes = await app.request(`/rooms/${room.code}/start`, {
       method: 'POST',
@@ -134,7 +134,7 @@ describe('Room endpoints', () => {
       body: JSON.stringify({}),
     }, env);
     expect(fourth.status).toBe(409);
-    const body = await fourth.json();
+    const body = (await fourth.json()) as any;
     expect(body.error).toBe('CAP_REACHED');
   });
 

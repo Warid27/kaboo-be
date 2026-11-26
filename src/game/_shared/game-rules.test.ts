@@ -188,6 +188,21 @@ describe('State Sanitization', () => {
     expect(p2State.drawnCard?.suit).toBe('hearts');
     expect(p2State.drawnCard?.faceUp).toBe(false);
   });
+
+  it('strips other players initialPeeked and private data', () => {
+    const players = ['p1', 'p2'];
+    let game = initializeGame(players, 'TEST', mockSettings);
+    game = processMove(game, { type: 'INITIAL_PEEK', cardIndex: 0 }, 'p1').state;
+    game = processMove(game, { type: 'INITIAL_PEEK', cardIndex: 1 }, 'p2').state;
+    game.players['p1'].private = { memory: 'secret' };
+    game.players['p2'].private = { memory: 'secret2' };
+
+    const p1View = sanitizeState(game, 'p1');
+    expect(p1View.initialPeeked).toEqual({ p1: [0] });
+    expect(p1View.initialPeeked?.p2).toBeUndefined();
+    expect(p1View.players['p2'].private).toBeUndefined();
+    expect(p1View.players['p1'].private).toEqual({ memory: 'secret' });
+  });
 });
 
 describe('INITIAL_PEEK', () => {

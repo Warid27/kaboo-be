@@ -1,12 +1,12 @@
 name = "kaboo-api"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
-route = "kaboo-api.warid.web.id/*"
+routes = [{ pattern = "kaboo-api.warid.web.id", custom_domain = true }]
 
 [[d1_databases]]
 binding = "KABOO_DB"
 database_name = "kaboo-db"
-database_id = "placeholder-replace-with-real-id"
+database_id = "35e513ea-a023-4030-932b-c7adbbc796f7"
 
 [[durable_objects.bindings]]
 name = "GAME_ROOM"
@@ -14,7 +14,11 @@ class_name = "GameRoom"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["GameRoom"]
+new_sqlite_classes = ["GameRoom"]
 
 [vars]
 ENVIRONMENT = "production"
+# Non-secret CORS allow-list (comma-separated, no wildcard). Override per
+# environment via dashboard / `wrangler secret` NOT needed — use [vars] or
+# dashboard Worker Settings > Variables.
+ALLOWED_ORIGINS = "https://kaboo.warid.web.id,http://localhost:3000,http://localhost:8787"

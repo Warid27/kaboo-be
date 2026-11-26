@@ -1,84 +1,93 @@
 # Kaboo API Reference
 
-Base URL: `https://kaboo-api.warid.web.id`
+Base URL: `https://kaboo-api.warid.web.id` (prod) — local: `http://localhost:8787`.
+All JSON. Session cookie: `kaboo=...` (HttpOnly, Secure, SameSite=Lax, 30d).
 
 ## Authentication
 
-All endpoints (except `/health` and `/auth/register`) require a valid session cookie (`kaboo=...`).
+All endpoints except `/health`, `POST /auth/register`, `POST /auth/session` require the session cookie.
 
 ### POST /auth/register
-Register a new account.
 
-**Request:** `{ email: string, password: string }`
-**Response:** `{ userId: string }` (also sets session cookie)
-**Side effect:** Calls `POST /auth/session` internally to log in immediately.
+**Request:** `{ email, password, username? }`
+**Response 201:** `{ user: { id, email } }` + `Set-Cookie`. Password rule: min 6 chars (client may require longer).
 
 ### POST /auth/session
-Log in (create session).
 
-**Request:** `{ email: string, password: string }`
-**Response:** 204 No Content (sets `kaboo` HttpOnly cookie)
-**Side effect:** Kicks any previous session for this user.
+**Request:** `{ email, password }`
+**Response 200:** `{ user: { id, email } }` + `Set-Cookie`. Not 204 — FE `request()` reads the JSON body; 204 has no body.
+**Side effect:** deletes previous sessions for the user (single active session).
 
 ### DELETE /auth/session
-Log out (destroy session).
 
-**Response:** 204 No Content (clears cookie)
+**Response:** 204 No Content (clears cookie).
 
 ### GET /auth/me
-Get current user.
 
-**Response:** `{ userId: string, email: string }` or 401.
+**Response:** `{ user: { id, email }, profile: { games_played, wins, best_score } }` or 401.
+
+### GET /profile
+
+**Response:** `{ profile: { id, username, avatarUrl, createdAt }, stats: { gamesPlayed, totalScore, lastPlayedAt }, history: [] }`.
+`history` and `lastPlayedAt` are stubs (`[]` / `null`) — no game-history table exists. See DEPLOYMENT.md.
+
+### PATCH /profile
+
+**Request:** `{ username? / displayName?, avatarUrl? (http(s) URL or null) }`
+**Response 200:** same shape as GET /profile (updated profile object, not 204 — FE reads the body).
 
 ---
 
 ## Lobby
 
 ### POST /rooms
-Create a new room (host).
 
-**Response:** `{ code: string, host: string }`
-**Limits:** Max 3 concurrent rooms. Returns 409 if at capacity.
+**Request:** `{ settings? }`
+**Response 201:** `{ room: { code, host, players, ready, status, settings } }`. 409 `CAP_REACHED` at 3 concurrent rooms.
 
 ### GET /rooms
-List active rooms.
 
-**Response:** `{ rooms: [{ code, host, playerCount, players, status }] }`
+**Response:** `{ rooms: [{ code, host, players, ready, status, settings }] }` (lobby + playing only).
 
 ### POST /rooms/join
-Join a room by code.
 
-**Request:** `{ code: string }`
-**Response:** `{ code, players, status }`
+**Request:** `{ code }`
+**Response:** `{ room: { code, host, players, ready, status, settings } }`
 
-### POST /rooms/:code/leave
-Leave a room.
+### POST /rooms/:code/leave → 204
 
-### POST /rooms/:code/ready
-Toggle ready status.
+### POST /rooms/:code/ready → `{ ok, isReady, ready }`
 
-### POST /rooms/:code/start
-Start the game (host only).
+### POST /rooms/:code/start → `{ ok: true }` (host only, all non-host ready, ≥2 players)
 
-### POST /rooms/:code/kick
-Kick a player (host only).
+### POST /rooms/:code/kick (host only)
 
-**Request:** `{ targetUserId: string }`
+**Request:** `{ targetId }` (not `targetUserId`)
+**Response:** `{ ok: true, players, status }`
 
 ---
 
 ## Game (via DO forwarding)
 
-All requests to `/:code/:action` are forwarded to the GameRoom Durable Object.
+Only two actions pass the Worker proxy: `ws` and `state`. Both require auth + room membership.
 
-### WebSocket: /:code/ws?userId=...
-Upgrade to WebSocket for real-time game state.
+### WebSocket: `/:CODE/ws`
 
-**Messages sent:** JSON `WSMessage` (see `kabooSocket.ts` types)
-**Messages received:** `{ t: 'state', state: GameState }` or `{ t: 'error', message: string }`
-**Close codes:** `4001` = kicked
+Identity from session cookie only — **never** `?userId=` (ignored/stripped if present).
+Close `4001` = kicked, `4000` = left. Server messages: `{ t: 'state', state }`, `{ t: 'error', message }`, `{ t: 'pong' }`, `{ t: 'kicked', reason }`.
+On upgrade (reconnect) the server immediately sends a current `{ t: 'state', state }` snapshot — clients must handle it.
 
----
+Game actions via WS only (not REST): `initial-peek {cardIndex}`, `ready`, `draw-deck`, `draw-discard`, `discard`, `swap {cardIndex}`, `call-kaboo`, `snap {cardIndex}`, `peek-own {cardIndex}`, `spy-opponent {targetPlayerId, cardIndex}`, `swap-any {card1, card2}`, `ping` → `pong`.
+
+### GET `/:CODE/state`
+
+**Response:** `{ state: GameState | null }` — sanitized per viewer (deck masked, face-down cards masked, others' `initialPeeked`/`private` stripped).
+403 `NOT_IN_ROOM` for non-members. 404 if room unknown.
+
+## CORS / Origins
+
+`ALLOWED_ORIGINS` Worker var (comma-separated, non-secret). Defaults: `https://kaboo.warid.web.id,http://localhost:3000,http://localhost:8787`. No wildcard. Credentialed (`credentials: true`). WS handshake uses the same Origin check.
+Local FE: `NEXT_PUBLIC_API_URL=http://localhost:8787` — FE must map `http(s)` → `ws(s)` for sockets (FE-side fix, see DEPLOYMENT.md).
 
 ## Health
 

@@ -21,6 +21,7 @@ const statements = [
     host_id TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'lobby' CHECK (status IN ('lobby','playing','ended')),
     players_json TEXT NOT NULL DEFAULT '[]',
+    ready_json TEXT NOT NULL DEFAULT '[]',
     settings_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL,
     last_active_at INTEGER NOT NULL
@@ -30,7 +31,9 @@ const statements = [
     id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     games_played INTEGER NOT NULL DEFAULT 0,
     wins INTEGER NOT NULL DEFAULT 0,
-    best_score INTEGER
+    best_score INTEGER,
+    display_name TEXT,
+    avatar_url TEXT
   )`,
 ];
 

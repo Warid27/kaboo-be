@@ -473,7 +473,19 @@ export const sanitizeState = (state: GameState, viewingPlayerId: string): GameSt
           return { ...card, value: 0, suit: 'hearts', rank: 'A', faceUp: false };
         });
       }
+      // Privacy: strip per-player private data from everyone except owner.
+      if (pid !== viewingPlayerId && player?.private !== undefined) {
+        delete player.private;
+      }
     }
+  }
+
+  // Privacy: my own initial-peek history only. Others' peek lists leak
+  // information about which cards were seen.
+  if (safeState.initialPeeked) {
+    safeState.initialPeeked = {
+      [viewingPlayerId]: safeState.initialPeeked[viewingPlayerId] ?? [],
+    };
   }
 
   // Mask Drawn Card

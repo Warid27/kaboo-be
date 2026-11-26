@@ -1,13 +1,16 @@
 const SESSION_DAYS = 30;
 
-function sha256hex(data: string): string {
-  // Simple hash for session token storage; not cryptographic — token is random 32 bytes
-  let h = 0x811c9dc5;
-  for (let i = 0; i < data.length; i++) {
-    h ^= data.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h.toString(16).padStart(8, '0');
+function toHex(buffer: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/** Real SHA-256 digest of a session token, used as the DB storage key. */
+export async function hashToken(token: string): Promise<string> {
+  const bytes = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return toHex(digest);
 }
 
 function generateToken(): string {
@@ -22,7 +25,7 @@ export async function createSession(
   db: D1Database
 ): Promise<string> {
   const raw = generateToken();
-  const tokenHash = sha256hex(raw);
+  const tokenHash = await hashToken(raw);
   const now = Date.now();
   const expiresAt = now + SESSION_DAYS * 24 * 60 * 60 * 1000;
 
@@ -38,7 +41,7 @@ export async function validateSession(
   token: string,
   db: D1Database
 ): Promise<{ userId: string } | null> {
-  const tokenHash = sha256hex(token);
+  const tokenHash = await hashToken(token);
   const row = await db
     .prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash = ?')
     .bind(tokenHash)
@@ -53,14 +56,11 @@ export async function validateSession(
   return { userId: row.user_id };
 }
 
-export async function deleteSession(tokenHash: string, db: D1Database): Promise<void> {
+export async function deleteSession(token: string, db: D1Database): Promise<void> {
+  const tokenHash = await hashToken(token);
   await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
 }
 
 export async function deleteAllUserSessions(userId: string, db: D1Database): Promise<void> {
   await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId).run();
-}
-
-export function hashTokenRaw(raw: string): string {
-  return sha256hex(raw);
 }

@@ -9,5 +9,6 @@ export default defineConfig({
   ],
   test: {
     setupFiles: ['./test/setup.ts'],
+    exclude: ['test/wire/**', '**/node_modules/**'],
   },
 });

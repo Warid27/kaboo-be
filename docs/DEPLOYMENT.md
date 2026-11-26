@@ -29,19 +29,29 @@
 
 ## First-Time Setup
 
-### Create D1 Database
+### D1 provisioning — EXACT steps (do NOT invent an ID)
+
+`wrangler.toml` ships with `database_id = "placeholder-replace-with-real-id"`.
+This is intentionally not a real ID; no local or remote D1 exists yet.
 
 ```bash
+# 1. Create the database (authenticated: `wrangler login` first)
 wrangler d1 create kaboo-db
-```
+# → output contains: database_id = "<uuid>"
 
-Copy the returned `database_id` into `wrangler.toml`.
+# 2. Paste that UUID into wrangler.toml ([[d1_databases]] database_id)
 
-### Apply Schema
-
-```bash
+# 3. Apply migrations remotely (ONE TIME, or via deploy workflow)
 wrangler d1 migrations apply kaboo-db --remote
+# Local-only check instead: wrangler d1 migrations apply kaboo-db --local
+
+# 4. Verify
+wrangler d1 list
+wrangler d1 info kaboo-db   # shows database_id
 ```
+
+Local dev needs no provisioning: `wrangler dev` creates local D1 + applies
+`migrations/*.sql` automatically. Wire tests wipe + recreate local D1 per run.
 
 ### Create Durable Object Migration
 
@@ -51,8 +61,11 @@ The `wrangler.toml` already includes the DO migration tag `v1` with `GameRoom` c
 
 All deployments happen via GitHub Actions on push to `main`:
 
-- **Backend** (`kaboo-api/.github/workflows/deploy.yml`): test → D1 migrate → wrangler deploy
+- **Backend** (`kaboo-api/.github/workflows/deploy.yml`): `verify` (typecheck + unit + wire, `--frozen-lockfile`) → `deploy` (re-runs verify) → D1 migrate → wrangler deploy
 - **Frontend** (`kaboo-fe/.github/workflows/deploy.yml`): test → next build → pages deploy
+
+Deploy is gated: neither the `verify` job nor the `deploy` job runs migrations
+before all checks pass. No remote migration is run from local work.
 
 ## Environment Variables
 
@@ -63,9 +76,29 @@ NEXT_PUBLIC_API_URL=https://kaboo-api.warid.web.id
 NEXT_PUBLIC_IS_ONLINE=true
 ```
 
-### Backend (wrangler.toml)
+Local:
+```
+NEXT_PUBLIC_API_URL=http://localhost:8787
+NEXT_PUBLIC_IS_ONLINE=true
+```
 
-No environment secrets needed in `wrangler.toml` — D1 and DO bindings are configured via the Cloudflare dashboard after first deploy.
+**FE socket fix required (kaboo-fe src/services/kabooSocket.ts):** `NEXT_PUBLIC_API_URL`
+is `http://`, but `new WebSocket(url)` requires `ws:`/`wss:`. FE must rewrite
+`http→ws`, `https→wss` before constructing the socket. Backend now sends a
+state snapshot on WS upgrade; FE should treat it as the reconnect re-sync
+(no separate `GET /:code/state` fetch needed, though it is available).
+
+### Backend (wrangler.toml [vars])
+
+```
+// Non-secret; comma-separated; no wildcard. Override per env in dashboard.
+ALLOWED_ORIGINS = "https://kaboo.warid.web.id,http://localhost:3000,http://localhost:8787"
+ENVIRONMENT = "production"
+```
+
+No secrets live in `wrangler.toml`. Cookie `Secure` flag: browsers treat
+`localhost` as a secure context, so `Secure` cookies work in local dev over
+`http://localhost`. Production must be HTTPS (custom domain above).
 
 ## Rollback
 
@@ -76,3 +109,29 @@ wrangler rollback <version-id>
 ```
 
 For Pages, use the deploy history in the dashboard to promote a previous deployment.
+
+## Remaining scope (not implemented — do not claim done)
+
+1. **Email:** `src/auth/email.ts` is a log-only stub. No provider (Resend/Postmark/etc.) is
+   integrated; signup/login security emails are NOT delivered. To ship: pick a
+   provider, add its key as a Worker secret, call its API best-effort, keep the
+   never-blocks-auth contract.
+2. **Profile stats/history:** `GET/PATCH /profile` returns `history: []` and
+   `lastPlayedAt: null`; `games_played/wins/best_score` are never updated by game
+   code (scoring only touches in-memory DO state + `markEnded`). To ship: add a
+   `game_history` table + update `profiles` from `handleScoring()`.
+3. **Remotion-style bloat — N/A:** no Remotion in this repo; nothing to remove.
+4. **FE dead calls:** `kaboo-fe/src/store/slices/lobbyActions.ts` calls
+   `gameApi.updateSettings/endGame/getGameState/toggleReady/startGame`, which do
+   not exist in `gameApi.ts` (that file was deleted in the uncommitted working
+   tree). Only `onlineStore.ts` is wired. FE must delete or rewrite that slice.
+5. **FE register double-login:** `gameApi.register()` calls `POST /auth/session`
+   again after register already set a cookie. Harmless (single-session rule
+   kicks the first) but wasteful; FE should drop the second call.
+6. **Rate limiter:** in-memory per-isolate (`Map` in `security.ts`); limits are
+   not global across isolates. Move to a DO/WAF for strict enforcement.
+7. **D1 placeholder:** `database_id` is still a placeholder — see provisioning above.
+8. **Host-from-order:** broadcasts/DO state do not carry authoritative host;
+   FE derives `isHost` from `playerOrder[0]` (shuffled) — display-only mismatch
+   with registry `host_id`. Fix: include host id in sanitized state or trust
+   `GET /rooms` host field.

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { env } from 'cloudflare:test';
-import { createRoom, listRooms, getRoom, deleteRoom } from './registry';
+import { createRoom, listRooms, getRoom, deleteRoom, joinRoom, removePlayerFromRoom, toggleReady } from './registry';
 
 async function seedUser(id: string) {
   await env.KABOO_DB.prepare('INSERT INTO users (id, email, pw_hash, pw_salt, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -80,5 +80,25 @@ describe('room registry', () => {
     // Now room 3 should succeed
     const fourth = await createRoom(env.KABOO_DB, 'host2');
     expect(fourth.ok).toBe(true);
+  });
+
+  it('ready flags survive another player leaving (except the leaver)', async () => {
+    const created = await createRoom(env.KABOO_DB, 'host1');
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const code = created.room.code;
+    const j = await joinRoom(env.KABOO_DB, code, 'host2');
+    expect(j.ok).toBe(true);
+    // host2 ready, host1 ready
+    expect((await toggleReady(env.KABOO_DB, code, 'host2')).ok).toBe(true);
+    expect((await toggleReady(env.KABOO_DB, code, 'host1')).ok).toBe(true);
+    // host1 leaves
+    const rem = await removePlayerFromRoom(env.KABOO_DB, code, 'host1');
+    expect(rem.ok).toBe(true);
+    const room = await getRoom(env.KABOO_DB, code);
+    const ready = JSON.parse(room!.ready_json ?? '[]') as string[];
+    expect(ready).toContain('host2');
+    expect(ready).not.toContain('host1');
+    expect(room!.host_id).toBe('host2');
   });
 });

@@ -19,6 +19,8 @@ export interface PlayerState {
   cards: Card[];
   score: number;
   kabooCalled: boolean;
+  /** Private to each player (effects/memory). Never broadcast to others. */
+  private?: Record<string, unknown>;
 }
 
 export interface GameSettings {

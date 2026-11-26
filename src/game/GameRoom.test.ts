@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { env, runInDurableObject, runDurableObjectAlarm } from 'cloudflare:test';
 import type { GameRoom } from './GameRoom';
+import type { Env } from '../index';
 
 function getRoomStub(roomCode: string) {
   const id = env.GAME_ROOM.idFromName(roomCode);
@@ -179,7 +180,7 @@ describe('GameRoom DO', () => {
     const beforePhase = body1.state.phase;
 
     // Send invalid action via WS message handler
-    await runInDurableObject(stub, async (instance: GameRoom, env: Env) => {
+    await runInDurableObject(stub, async (instance: GameRoom) => {
       // Simulate an invalid action by calling handleAction indirectly
       // The DO's webSocketMessage handles this, but we test the processMove path
       const { processMove } = await import('./_shared/game-rules');

@@ -2,22 +2,28 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../index';
 import type { GameState, GameAction, GameSettings } from './_shared/types';
 import { initializeGame, processMove, sanitizeState } from './_shared/game-rules';
-import { getRoom, updateRoomStatus, markEnded } from '../db/registry';
-
-interface ConnectionData {
-  userId: string;
-}
+import { markEnded } from '../db/registry';
 
 interface WSMessage {
   t: string;
   [key: string]: unknown;
 }
 
-const TURN_TIMER_SECONDS = 30;
+const DEFAULT_TURN_TIMER_SECONDS = 30;
+
+function intField(value: unknown): number | undefined {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
+}
+
+function turnTimerMs(state: GameState | null): number {
+  const parsed = parseInt(state?.settings?.turnTimer ?? '', 10);
+  const seconds = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TURN_TIMER_SECONDS;
+  return seconds * 1000;
+}
 
 export class GameRoom extends DurableObject<Env> {
   private state: GameState | null = null;
-  private turnAlarmScheduled = false;
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -30,22 +36,51 @@ export class GameRoom extends DurableObject<Env> {
       const userId = url.searchParams.get('userId');
       if (!userId) return new Response('Missing userId', { status: 400 });
       if (!this.state) await this.loadState();
+      // Privacy: non-players get forbidden, never a sanitized view.
+      if (this.state && !this.state.players[userId]) {
+        return Response.json({ error: 'NOT_IN_ROOM', message: 'Not in this room' }, { status: 403 });
+      }
       const safe = this.state ? sanitizeState(this.state, userId) : null;
       return Response.json({ state: safe });
     }
 
+    // Internal lifecycle API — only reachable via the Worker (service bindings
+    // are not publicly routable), and the Worker authenticates every caller.
+    if (url.pathname === '/initialize' && request.method === 'POST') {
+      const body = await request.json<{ playerIds?: unknown; roomCode?: unknown; settings?: unknown }>();
+      if (
+        !Array.isArray(body.playerIds) ||
+        body.playerIds.length < 2 ||
+        body.playerIds.some((p) => typeof p !== 'string') ||
+        typeof body.roomCode !== 'string'
+      ) {
+        return Response.json({ error: 'VALIDATION' }, { status: 400 });
+      }
+      await this.initializeGame(body.playerIds as string[], body.roomCode, body.settings as GameSettings);
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === '/kick' && request.method === 'POST') {
-      const { targetId } = await request.json<{ targetId: string }>();
+      for (const s of this.ctx.getWebSockets()) {
+      }
+      const body = await request.json<{ targetId?: unknown; closeCode?: unknown }>();
+      if (typeof body.targetId !== 'string') {
+        return Response.json({ error: 'VALIDATION' }, { status: 400 });
+      }
+      const closeCode = body.closeCode === 4000 ? 4000 : 4001;
+      const reason = closeCode === 4001 ? 'Kicked' : 'Left';
+      // Explicit protocol-level notice first — some runtimes defer or drop
+      // server-initiated close frames, so clients must not rely on them.
+      for (const ws of this.ctx.getWebSockets(body.targetId)) {
+        try {
+          ws.send(JSON.stringify({ t: 'kicked', reason }));
+        } catch {}
+        try {
+          ws.close(closeCode, reason);
+        } catch {}
+      }
       if (this.state) {
-        await this.kickPlayer(targetId);
-      } else {
-        const sockets = this.ctx.getWebSockets();
-        for (const ws of sockets) {
-          const tags = this.ctx.getTags(ws);
-          if (tags[0] === targetId) {
-            ws.close(4001, 'Kicked');
-          }
-        }
+        await this.kickPlayer(body.targetId, closeCode);
       }
       return Response.json({ ok: true });
     }
@@ -53,17 +88,37 @@ export class GameRoom extends DurableObject<Env> {
     return new Response('Not found', { status: 404 });
   }
 
-  private handleWebSocketUpgrade(request: Request): Response {
+  private async handleWebSocketUpgrade(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const userId = url.searchParams.get('userId');
     if (!userId) {
       return new Response('Missing userId', { status: 400 });
     }
 
+    // Privacy: WS upgrades for non-players are refused. Lobby sockets
+    // (game not yet initialized) are allowed — presence has no game data.
+    if (!this.state) await this.loadState();
+    if (this.state && !this.state.players[userId]) {
+      return new Response('Not in room', { status: 403 });
+    }
+
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
 
     this.ctx.acceptWebSocket(server, [userId]);
+
+    // Re-establish presence + push current state so reconnecting clients
+    // re-sync without waiting for the next action. Only the reconnecting
+    // socket gets the snapshot; the broadcastState() below updates others
+    // about presence (and re-sending state to everyone is harmless).
+    if (this.state && this.state.players[userId]) {
+      this.state.players[userId].isConnected = true;
+      await this.saveState();
+      try {
+        server.send(JSON.stringify({ t: 'state', state: sanitizeState(this.state, userId) }));
+      } catch {}
+      this.broadcastState();
+    }
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -84,6 +139,13 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
+    // Heartbeat — respond with pong so clients can detect liveness without
+    // tripping action validation.
+    if (msg.t === 'ping') {
+      ws.send(JSON.stringify({ t: 'pong' }));
+      return;
+    }
+
     try {
       await this.handleAction(userId, msg);
     } catch (err) {
@@ -93,7 +155,21 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    // Connection closed — no cleanup needed for game state
+    const tags = this.ctx.getTags(ws);
+    const userId = tags[0];
+    if (!userId) return;
+
+    // Only mark disconnected when no other socket for this user remains
+    // (handles reconnect races / multiple tabs).
+    const remaining = this.ctx.getWebSockets(userId).filter((s) => s !== ws);
+    if (remaining.length > 0) return;
+
+    if (!this.state) await this.loadState();
+    if (this.state?.players[userId]?.isConnected) {
+      this.state.players[userId].isConnected = false;
+      await this.saveState();
+      this.broadcastState();
+    }
   }
 
   private async handleAction(userId: string, msg: WSMessage): Promise<void> {
@@ -121,7 +197,7 @@ export class GameRoom extends DurableObject<Env> {
 
     // Schedule turn timer if in playing phase
     if (this.state.phase === 'playing' && this.state.currentTurnUserId) {
-      this.scheduleTurnTimer();
+      await this.scheduleTurnTimer();
     }
 
     // Handle scoring phase — update registry
@@ -132,8 +208,10 @@ export class GameRoom extends DurableObject<Env> {
 
   private parseAction(msg: WSMessage): GameAction | null {
     switch (msg.t) {
-      case 'initial-peek':
-        return { type: 'INITIAL_PEEK', cardIndex: msg.cardIndex as number };
+      case 'initial-peek': {
+        const cardIndex = intField(msg.cardIndex);
+        return cardIndex === undefined ? null : { type: 'INITIAL_PEEK', cardIndex };
+      }
       case 'ready':
         return { type: 'READY_TO_PLAY' };
       case 'draw-deck':
@@ -142,68 +220,87 @@ export class GameRoom extends DurableObject<Env> {
         return { type: 'DRAW_FROM_DISCARD' };
       case 'discard':
         return { type: 'DISCARD_DRAWN' };
-      case 'swap':
-        return { type: 'SWAP_WITH_OWN', cardIndex: msg.cardIndex as number };
+      case 'swap': {
+        const cardIndex = intField(msg.cardIndex ?? msg.ownCardIndex);
+        return cardIndex === undefined ? null : { type: 'SWAP_WITH_OWN', cardIndex };
+      }
       case 'call-kaboo':
         return { type: 'CALL_KABOO' };
-      case 'snap':
-        return { type: 'SNAP', cardIndex: msg.cardIndex as number };
-      case 'peek-own':
-        return { type: 'PEEK_OWN', cardIndex: msg.cardIndex as number };
-      case 'spy-opponent':
-        return {
-          type: 'SPY_OPPONENT',
-          targetPlayerId: msg.targetPlayerId as string,
-          cardIndex: msg.cardIndex as number,
-        };
-      case 'swap-any':
-        return {
-          type: 'SWAP_ANY',
-          card1: msg.card1 as { playerId: string; cardIndex: number },
-          card2: msg.card2 as { playerId: string; cardIndex: number },
-        };
+      case 'snap': {
+        const cardIndex = intField(msg.cardIndex);
+        return cardIndex === undefined ? null : { type: 'SNAP', cardIndex };
+      }
+      case 'peek-own': {
+        const cardIndex = intField(msg.cardIndex);
+        return cardIndex === undefined ? null : { type: 'PEEK_OWN', cardIndex };
+      }
+      case 'spy-opponent': {
+        const cardIndex = intField(msg.cardIndex);
+        if (cardIndex === undefined || typeof msg.targetPlayerId !== 'string') return null;
+        return { type: 'SPY_OPPONENT', targetPlayerId: msg.targetPlayerId, cardIndex };
+      }
+      case 'swap-any': {
+        const c1 = msg.card1 as { playerId?: unknown; cardIndex?: unknown } | undefined;
+        const c2 = msg.card2 as { playerId?: unknown; cardIndex?: unknown } | undefined;
+        if (!c1 || !c2) return null;
+        const i1 = intField(c1.cardIndex);
+        const i2 = intField(c2.cardIndex);
+        if (i1 === undefined || i2 === undefined || typeof c1.playerId !== 'string' || typeof c2.playerId !== 'string') {
+          return null;
+        }
+        return { type: 'SWAP_ANY', card1: { playerId: c1.playerId, cardIndex: i1 }, card2: { playerId: c2.playerId, cardIndex: i2 } };
+      }
       default:
         return null;
     }
   }
 
-  // --- Lifecycle API (called from Worker routes) ---
+  // --- Lifecycle API (called from Worker routes via internal fetch) ---
 
   async initializeGame(playerIds: string[], roomCode: string, settings: GameSettings): Promise<void> {
     this.state = initializeGame(playerIds, roomCode, settings);
+    // Fresh game — clear any stale alarm from a previous round.
+    await this.ctx.storage.deleteAlarm().catch(() => {});
     await this.saveState();
   }
 
-  async kickPlayer(targetId: string): Promise<void> {
+  async kickPlayer(targetId: string, closeCode: 4000 | 4001 = 4001): Promise<void> {
     if (!this.state) return;
+
+    const wasActive = this.state.currentTurnUserId === targetId;
+    const activeIdx = wasActive ? this.state.playerOrder.indexOf(targetId) : -1;
 
     // Remove from playerOrder
     this.state.playerOrder = this.state.playerOrder.filter((id) => id !== targetId);
     delete this.state.players[targetId];
 
-    // If it was their turn, advance
-    if (this.state.currentTurnUserId === targetId) {
-      const idx = this.state.playerOrder.indexOf(targetId);
-      if (idx >= 0) {
-        this.state.currentTurnUserId = this.state.playerOrder[(idx + 1) % this.state.playerOrder.length];
-      }
+    // If it was their turn, advance to the next *remaining* player
+    if (wasActive && this.state.playerOrder.length > 0) {
+      const nextIdx = activeIdx >= 0 ? activeIdx % this.state.playerOrder.length : 0;
+      this.state.currentTurnUserId = this.state.playerOrder[nextIdx];
+    } else if (this.state.playerOrder.length === 0) {
+      this.state.currentTurnUserId = null;
     }
 
     await this.saveState();
     this.broadcastState();
 
-    // Disconnect the kicked player's WebSocket
-    const sockets = this.ctx.getWebSockets();
-    for (const ws of sockets) {
-      const tags = this.ctx.getTags(ws);
-      if (tags[0] === targetId) {
-        ws.close(4001, 'Kicked');
-      }
+    // Notify + disconnect the removed player's WebSocket(s)
+    const reason = closeCode === 4001 ? 'Kicked' : 'Left';
+    for (const ws of this.ctx.getWebSockets(targetId)) {
+      try {
+        ws.send(JSON.stringify({ t: 'kicked', reason }));
+      } catch {}
+      try {
+        ws.close(closeCode, reason);
+      } catch {}
     }
   }
 
   async cleanup(): Promise<void> {
     this.state = null;
+    await this.ctx.storage.deleteAlarm().catch(() => {});
+    await this.ctx.storage.deleteAll().catch(() => {});
     this.ctx.abort();
   }
 
@@ -216,13 +313,25 @@ export class GameRoom extends DurableObject<Env> {
       const tags = this.ctx.getTags(ws);
       const userId = tags[0];
       if (!userId) continue;
-      const safe = sanitizeState(this.state, userId);
-      ws.send(JSON.stringify({ t: 'state', state: safe }));
+      try {
+        const safe = sanitizeState(this.state, userId);
+        ws.send(JSON.stringify({ t: 'state', state: safe }));
+      } catch {
+        // Dead socket — skip so one bad connection cannot desync the rest.
+      }
     }
   }
 
-  private scheduleTurnTimer(): void {
-    this.ctx.storage.setAlarm(Date.now() + TURN_TIMER_SECONDS * 1000);
+  /**
+   * Schedule (or pull earlier) the turn deadline. Guards against double-alarm:
+   * never pushes an existing, earlier alarm further out.
+   */
+  private async scheduleTurnTimer(): Promise<void> {
+    const target = Date.now() + turnTimerMs(this.state);
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > target) {
+      await this.ctx.storage.setAlarm(target);
+    }
   }
 
   async alarm(): Promise<void> {
@@ -237,7 +346,13 @@ export class GameRoom extends DurableObject<Env> {
       const idx = this.state.playerOrder.indexOf(currentId);
       this.state.currentTurnUserId = this.state.playerOrder[(idx + 1) % this.state.playerOrder.length];
     } else if (this.state.phase === 'playing' && currentId) {
-      // Auto-random pass: apply a legal pass action for the current player
+      if (this.state.pendingEffect || this.state.turnPhase === 'effect') {
+        // A card effect is awaiting resolution — do NOT void it or steal the
+        // turn. Extend the deadline once; the player still gets to resolve.
+        await this.scheduleTurnTimer();
+        return;
+      }
+      // Auto-pass: apply legal draw+discard for the current player
       try {
         processMove(this.state, { type: 'DRAW_FROM_DECK' }, currentId);
         if (this.state.drawnCard) {
@@ -252,9 +367,14 @@ export class GameRoom extends DurableObject<Env> {
         } catch {
           this.state.turnPhase = 'draw';
           const idx = this.state.playerOrder.indexOf(currentId);
-          this.state.currentTurnUserId = this.state.playerOrder[(idx + 1) % this.state.playerOrder.length];
+          if (idx >= 0) {
+            this.state.currentTurnUserId = this.state.playerOrder[(idx + 1) % this.state.playerOrder.length];
+          }
         }
       }
+    } else {
+      // Terminal/other phase — stale alarm is a no-op.
+      return;
     }
 
     await this.saveState();
@@ -262,25 +382,22 @@ export class GameRoom extends DurableObject<Env> {
 
     // Schedule next turn timer if still playing
     if (this.state.phase === 'playing') {
-      this.scheduleTurnTimer();
+      await this.scheduleTurnTimer();
     }
 
     // Handle scoring
-    if (this.state.phase === 'scoring') {
+    if ((this.state.phase as GameState['phase']) === 'scoring') {
       await this.handleScoring();
     }
   }
 
   private async handleScoring(): Promise<void> {
-    if (!this.state) return;
+    if (!this.state || this.state.phase !== 'scoring') return;
     const code = this.state.roomCode;
-    await markEnded(this.ctx.blockConcurrencyWith(async () => {}), code).catch(() => {});
-    // Registry update via external call
     try {
-      const env = this.env;
-      await markEnded(env.KABOO_DB, code);
+      await markEnded(this.env.KABOO_DB, code);
     } catch {
-      // Best-effort
+      // Best-effort registry sync; DO state remains source of truth for play.
     }
   }
 

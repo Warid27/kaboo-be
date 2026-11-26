@@ -11,14 +11,16 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "hono": "^4.6.0"
+    "hono": "^4.13.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "latest",
-    "@cloudflare/vitest-pool-workers": "latest",
-    "wrangler": "latest",
-    "vitest": "latest",
-    "@types/bun": "latest",
-    "typescript": "latest"
+    "@cloudflare/workers-types": "^5.20260809.1",
+    "@cloudflare/vitest-pool-workers": "^0.20.3",
+    "@types/bun": "^1.3.14",
+    "@types/ws": "^8.18.0",
+    "typescript": "~7.0.2",
+    "vitest": "^4.1.10",
+    "wrangler": "^4.120.0",
+    "ws": "^8.18.0"
   }
 }
