@@ -60,9 +60,9 @@ roomRouter.post('/rooms', sessionMiddleware, async (c) => {
 // Join room
 roomRouter.post('/rooms/join', sessionMiddleware, async (c) => {
   const userId = c.get('userId');
-  const { code } = await c.req.json<{ code?: string }>();
+  const { code } = (await c.req.json<{ code?: unknown } | null>()) ?? {};
 
-  if (!code || code.length !== 6) {
+  if (typeof code !== 'string' || code.length !== 6) {
     return c.json({ error: 'VALIDATION', message: '6-character room code required' }, 400);
   }
 

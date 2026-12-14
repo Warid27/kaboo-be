@@ -16,6 +16,8 @@ export function parseAllowedOrigins(raw?: string): string[] {
 /**
  * Defense-in-depth CSRF check: for state-changing requests that carry an
  * Origin header (i.e. browser-initiated), the origin must be allow-listed.
+ * WebSocket upgrades are GET requests but carry the session cookie and
+ * accept game actions, so they are checked too (cross-site WS hijacking).
  * Non-browser clients (no Origin header) are unaffected; cookie SameSite=Lax
  * remains the primary CSRF defense.
  */
@@ -23,8 +25,10 @@ export function originCheckFor(
   method: string,
   origin: string | undefined,
   allowed: Set<string>,
+  isWebSocketUpgrade = false,
 ): Response | null {
-  if (method !== 'GET' && method !== 'HEAD' && origin && !allowed.has(origin)) {
+  const stateChanging = isWebSocketUpgrade || (method !== 'GET' && method !== 'HEAD');
+  if (stateChanging && origin && !allowed.has(origin)) {
     return new Response(JSON.stringify({ error: 'BAD_ORIGIN', message: 'Origin not allowed' }), {
       status: 403,
       headers: { 'Content-Type': 'application/json' },

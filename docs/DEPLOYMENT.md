@@ -31,8 +31,8 @@
 
 ### D1 provisioning — EXACT steps (do NOT invent an ID)
 
-`wrangler.toml` ships with `database_id = "placeholder-replace-with-real-id"`.
-This is intentionally not a real ID; no local or remote D1 exists yet.
+`wrangler.toml` now holds the real `database_id` of the production `kaboo-db`.
+Only repeat these steps when provisioning a new environment.
 
 ```bash
 # 1. Create the database (authenticated: `wrangler login` first)
@@ -61,7 +61,7 @@ The `wrangler.toml` already includes the DO migration tag `v1` with `GameRoom` c
 
 All deployments happen via GitHub Actions on push to `main`:
 
-- **Backend** (`kaboo-api/.github/workflows/deploy.yml`): `verify` (typecheck + unit + wire, `--frozen-lockfile`) → `deploy` (re-runs verify) → D1 migrate → wrangler deploy
+- **Backend** (`kaboo-be/.github/workflows/deploy.yml`): `verify` (typecheck + unit + wire, `--frozen-lockfile`) → `deploy` (re-runs verify) → D1 migrate → wrangler deploy
 - **Frontend** (`kaboo-fe/.github/workflows/deploy.yml`): test → next build → pages deploy
 
 Deploy is gated: neither the `verify` job nor the `deploy` job runs migrations
@@ -121,6 +121,9 @@ For Pages, use the deploy history in the dashboard to promote a previous deploym
    code (scoring only touches in-memory DO state + `markEnded`). To ship: add a
    `game_history` table + update `profiles` from `handleScoring()`.
 3. **Remotion-style bloat — N/A:** no Remotion in this repo; nothing to remove.
+   **Online effect UI (FE):** the FE must handle `peek-result` frames and send
+   `swap-any` for J/Q/K; the K "full vision" two-step (look, then decide) is not
+   in the protocol yet — K currently swaps like J.
 4. **FE dead calls:** `kaboo-fe/src/store/slices/lobbyActions.ts` calls
    `gameApi.updateSettings/endGame/getGameState/toggleReady/startGame`, which do
    not exist in `gameApi.ts` (that file was deleted in the uncommitted working
@@ -130,7 +133,7 @@ For Pages, use the deploy history in the dashboard to promote a previous deploym
    kicks the first) but wasteful; FE should drop the second call.
 6. **Rate limiter:** in-memory per-isolate (`Map` in `security.ts`); limits are
    not global across isolates. Move to a DO/WAF for strict enforcement.
-7. **D1 placeholder:** `database_id` is still a placeholder — see provisioning above.
+7. **D1 placeholder:** resolved — `wrangler.toml` holds the real `database_id`.
 8. **Host-from-order:** broadcasts/DO state do not carry authoritative host;
    FE derives `isHost` from `playerOrder[0]` (shuffled) — display-only mismatch
    with registry `host_id`. Fix: include host id in sanitized state or trust
