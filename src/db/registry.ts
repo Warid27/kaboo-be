@@ -2,6 +2,9 @@ const MAX_ROOMS = 3;
 const MAX_COLLISION_RETRIES = 5;
 const LOBBY_TTL_MS = 6 * 60 * 60 * 1000; // idle lobby expires after 6h
 const ENDED_TTL_MS = 60 * 60 * 1000; // ended rooms are swept after 1h
+// A 'playing' room with no game activity for this long is abandoned. Live
+// games refresh last_active_at from the Durable Object (see touchRoom).
+const PLAYING_TTL_MS = 2 * 60 * 60 * 1000;
 
 function randomCodeChar(chars: string): string {
   const buf = new Uint32Array(1);
@@ -60,10 +63,13 @@ export interface CreateRoomError {
   message: string;
 }
 
-/** Lazy TTL sweep — keeps abandoned lobbies/ended rows from leaking the room cap. */
+/** Lazy TTL sweep — keeps abandoned lobbies/games/ended rows from leaking the room cap. */
 export async function sweepStaleRooms(db: D1Database): Promise<void> {
   const now = Date.now();
   await db.batch([
+    // Abandoned games are marked ended (not deleted) so members see ENDED,
+    // then they are removed by the ended-room rule on a later sweep.
+    db.prepare("UPDATE room_registry SET status = 'ended', last_active_at = ? WHERE status = 'playing' AND last_active_at < ?").bind(now, now - PLAYING_TTL_MS),
     db.prepare("DELETE FROM room_registry WHERE status = 'lobby' AND last_active_at < ?").bind(now - LOBBY_TTL_MS),
     db.prepare("DELETE FROM room_registry WHERE status = 'ended' AND last_active_at < ?").bind(now - ENDED_TTL_MS),
   ]);
@@ -263,6 +269,13 @@ export async function toggleReady(
 
 export async function markEnded(db: D1Database, code: string): Promise<void> {
   await db.prepare("UPDATE room_registry SET status = 'ended', last_active_at = ? WHERE code = ?")
+    .bind(Date.now(), code)
+    .run();
+}
+
+/** Refresh a live game's activity time so the TTL sweep leaves it alone. */
+export async function touchRoom(db: D1Database, code: string): Promise<void> {
+  await db.prepare("UPDATE room_registry SET last_active_at = ? WHERE code = ? AND status = 'playing'")
     .bind(Date.now(), code)
     .run();
 }

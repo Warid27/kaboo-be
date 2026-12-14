@@ -1,8 +1,8 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../index';
 import type { GameState, GameAction, GameSettings } from './_shared/types';
-import { initializeGame, processMove, sanitizeState } from './_shared/game-rules';
-import { markEnded } from '../db/registry';
+import { initializeGame, processMove, sanitizeState, forfeitTurn } from './_shared/game-rules';
+import { markEnded, touchRoom } from '../db/registry';
 
 interface WSMessage {
   t: string;
@@ -10,6 +10,12 @@ interface WSMessage {
 }
 
 const DEFAULT_TURN_TIMER_SECONDS = 30;
+/** Time everyone gets to peek at their 2 cards before play starts anyway. */
+const MIN_INITIAL_LOOK_MS = 60_000;
+/** Registry last_active_at is refreshed at most this often per room. */
+const TOUCH_INTERVAL_MS = 60_000;
+/** Storage key: the current turn already got its one effect-resolution extension. */
+const EFFECT_GRACE_KEY = 'effectGrace';
 
 function intField(value: unknown): number | undefined {
   const n = Number(value);
@@ -24,6 +30,7 @@ function turnTimerMs(state: GameState | null): number {
 
 export class GameRoom extends DurableObject<Env> {
   private state: GameState | null = null;
+  private lastTouchAt = 0;
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -61,8 +68,6 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     if (url.pathname === '/kick' && request.method === 'POST') {
-      for (const s of this.ctx.getWebSockets()) {
-      }
       const body = await request.json<{ targetId?: unknown; closeCode?: unknown }>();
       if (typeof body.targetId !== 'string') {
         return Response.json({ error: 'VALIDATION' }, { status: 400 });
@@ -114,6 +119,11 @@ export class GameRoom extends DurableObject<Env> {
     if (this.state && this.state.players[userId]) {
       this.state.players[userId].isConnected = true;
       await this.saveState();
+      // The turn timer pauses while nobody is connected (see alarm()).
+      // Resume it when a player comes back.
+      if (this.state.phase === 'playing' && (await this.ctx.storage.getAlarm()) === null) {
+        await this.resetTurnTimer();
+      }
       try {
         server.send(JSON.stringify({ t: 'state', state: sanitizeState(this.state, userId) }));
       } catch {}
@@ -187,6 +197,9 @@ export class GameRoom extends DurableObject<Env> {
       throw new Error('Invalid action');
     }
 
+    const prevPhase = this.state.phase;
+    const prevTurn = this.state.currentTurnUserId;
+
     // Process the move
     const result = processMove(this.state, action, userId);
     this.state = result.state;
@@ -195,10 +208,28 @@ export class GameRoom extends DurableObject<Env> {
     await this.saveState();
     this.broadcastState();
 
-    // Schedule turn timer if in playing phase
-    if (this.state.phase === 'playing' && this.state.currentTurnUserId) {
-      await this.scheduleTurnTimer();
+    // Peek effects reveal a card to the acting player only. The card stays
+    // masked in the broadcast state, so send it privately to that player.
+    if (result.result && (action.type === 'PEEK_OWN' || action.type === 'SPY_OPPONENT')) {
+      this.sendTo(userId, {
+        t: 'peek-result',
+        playerId: action.type === 'PEEK_OWN' ? userId : action.targetPlayerId,
+        cardIndex: action.cardIndex,
+        card: { ...(result.result as object), faceUp: true },
+      });
     }
+
+    // Turn timer: a new turn (or the start of play) gets a full timer; a
+    // move inside the same turn never extends the deadline.
+    if (this.state.phase === 'playing' && this.state.currentTurnUserId) {
+      if (prevPhase !== 'playing' || prevTurn !== this.state.currentTurnUserId) {
+        await this.resetTurnTimer();
+      } else {
+        await this.scheduleTurnTimer();
+      }
+    }
+
+    await this.touchRegistry();
 
     // Handle scoring phase — update registry
     if (this.state.phase === 'scoring') {
@@ -259,9 +290,13 @@ export class GameRoom extends DurableObject<Env> {
 
   async initializeGame(playerIds: string[], roomCode: string, settings: GameSettings): Promise<void> {
     this.state = initializeGame(playerIds, roomCode, settings);
-    // Fresh game — clear any stale alarm from a previous round.
+    // Fresh game — clear any stale alarm/grace from a previous round, then
+    // give everyone a deadline for the initial look so one idle player
+    // cannot hold the whole table in initial_look forever.
     await this.ctx.storage.deleteAlarm().catch(() => {});
+    await this.ctx.storage.delete(EFFECT_GRACE_KEY).catch(() => false);
     await this.saveState();
+    await this.ctx.storage.setAlarm(Date.now() + Math.max(MIN_INITIAL_LOOK_MS, 2 * turnTimerMs(this.state)));
   }
 
   async kickPlayer(targetId: string, closeCode: 4000 | 4001 = 4001): Promise<void> {
@@ -269,6 +304,20 @@ export class GameRoom extends DurableObject<Env> {
 
     const wasActive = this.state.currentTurnUserId === targetId;
     const activeIdx = wasActive ? this.state.playerOrder.indexOf(targetId) : -1;
+
+    // A player who leaves mid-turn must not hand their held card or a
+    // pending effect to the next player. Put the card on the discard pile.
+    if (wasActive && this.state.phase === 'playing') {
+      if (this.state.drawnCard) {
+        const card = this.state.drawnCard;
+        card.faceUp = true;
+        delete card.source;
+        this.state.discardPile.push(card);
+        this.state.drawnCard = null;
+      }
+      this.state.pendingEffect = null;
+      this.state.turnPhase = 'draw';
+    }
 
     // Remove from playerOrder
     this.state.playerOrder = this.state.playerOrder.filter((id) => id !== targetId);
@@ -282,8 +331,23 @@ export class GameRoom extends DurableObject<Env> {
       this.state.currentTurnUserId = null;
     }
 
+    // If everyone still in the game is ready, the initial look is over.
+    if (
+      this.state.phase === 'initial_look' &&
+      this.state.playerOrder.length > 0 &&
+      this.state.playerOrder.every((pid) => this.state!.players[pid]?.isReady)
+    ) {
+      this.state.phase = 'playing';
+      this.state.turnPhase = 'draw';
+      this.state.lastAction = 'All players ready! Game started.';
+    }
+
     await this.saveState();
     this.broadcastState();
+
+    if (this.state.phase === 'playing' && this.state.currentTurnUserId && (wasActive || !(await this.ctx.storage.getAlarm()))) {
+      await this.resetTurnTimer();
+    }
 
     // Notify + disconnect the removed player's WebSocket(s)
     const reason = closeCode === 4001 ? 'Kicked' : 'Left';
@@ -305,6 +369,28 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   // --- Internal ---
+
+  private sendTo(userId: string, message: Record<string, unknown>): void {
+    const payload = JSON.stringify(message);
+    for (const ws of this.ctx.getWebSockets(userId)) {
+      try {
+        ws.send(payload);
+      } catch {}
+    }
+  }
+
+  /** Keep the registry row fresh so live games are never swept as stale. */
+  private async touchRegistry(): Promise<void> {
+    if (!this.state) return;
+    const now = Date.now();
+    if (now - this.lastTouchAt < TOUCH_INTERVAL_MS) return;
+    this.lastTouchAt = now;
+    try {
+      await touchRoom(this.env.KABOO_DB, this.state.roomCode);
+    } catch {
+      // Best-effort.
+    }
+  }
 
   private broadcastState(): void {
     if (!this.state) return;
@@ -334,43 +420,56 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
+  /** Start a fresh, full turn deadline (new turn or start of play). */
+  private async resetTurnTimer(): Promise<void> {
+    await this.ctx.storage.delete(EFFECT_GRACE_KEY);
+    await this.ctx.storage.setAlarm(Date.now() + turnTimerMs(this.state));
+  }
+
   async alarm(): Promise<void> {
     if (!this.state) {
       await this.loadState();
     }
     if (!this.state) return;
 
+    // Nobody connected: pause instead of auto-playing an empty table
+    // forever. The timer resumes when a player reconnects.
+    if (this.ctx.getWebSockets().length === 0) return;
+
     const currentId = this.state.currentTurnUserId;
 
-    if (this.state.phase === 'initial_look' && currentId) {
-      const idx = this.state.playerOrder.indexOf(currentId);
-      this.state.currentTurnUserId = this.state.playerOrder[(idx + 1) % this.state.playerOrder.length];
+    if (this.state.phase === 'initial_look') {
+      // Initial-look deadline: start play with whoever has not pressed ready.
+      for (const pid of this.state.playerOrder) {
+        if (this.state.players[pid]) this.state.players[pid].isReady = true;
+      }
+      this.state.phase = 'playing';
+      this.state.turnPhase = 'draw';
+      this.state.lastAction = 'All players ready! Game started.';
     } else if (this.state.phase === 'playing' && currentId) {
       if (this.state.pendingEffect || this.state.turnPhase === 'effect') {
-        // A card effect is awaiting resolution — do NOT void it or steal the
-        // turn. Extend the deadline once; the player still gets to resolve.
-        await this.scheduleTurnTimer();
-        return;
-      }
-      // Auto-pass: apply legal draw+discard for the current player
-      try {
-        processMove(this.state, { type: 'DRAW_FROM_DECK' }, currentId);
-        if (this.state.drawnCard) {
-          processMove(this.state, { type: 'DISCARD_DRAWN' }, currentId);
+        // A card effect is awaiting resolution. Give the player one extra
+        // turn-length to resolve it, then skip the effect so the game
+        // cannot stall forever on an idle or disconnected player.
+        const graced = await this.ctx.storage.get<boolean>(EFFECT_GRACE_KEY);
+        if (!graced) {
+          await this.ctx.storage.put(EFFECT_GRACE_KEY, true);
+          await this.ctx.storage.setAlarm(Date.now() + turnTimerMs(this.state));
+          return;
         }
-      } catch {
+        forfeitTurn(this.state);
+      } else if (this.state.turnPhase === 'draw') {
+        // Auto-pass: draw from the deck and discard it without its effect.
+        // An empty deck ends the round inside drawFromDeck.
         try {
-          processMove(this.state, { type: 'DRAW_FROM_DISCARD' }, currentId);
-          if (this.state.drawnCard) {
-            processMove(this.state, { type: 'DISCARD_DRAWN' }, currentId);
-          }
+          processMove(this.state, { type: 'DRAW_FROM_DECK' }, currentId);
+          if (this.state.drawnCard) forfeitTurn(this.state);
         } catch {
-          this.state.turnPhase = 'draw';
-          const idx = this.state.playerOrder.indexOf(currentId);
-          if (idx >= 0) {
-            this.state.currentTurnUserId = this.state.playerOrder[(idx + 1) % this.state.playerOrder.length];
-          }
+          forfeitTurn(this.state);
         }
+      } else {
+        // Holding a drawn card: discard it (no effect) and end the turn.
+        forfeitTurn(this.state);
       }
     } else {
       // Terminal/other phase — stale alarm is a no-op.
@@ -380,10 +479,12 @@ export class GameRoom extends DurableObject<Env> {
     await this.saveState();
     this.broadcastState();
 
-    // Schedule next turn timer if still playing
+    // New turn (or start of play) gets a full timer.
     if (this.state.phase === 'playing') {
-      await this.scheduleTurnTimer();
+      await this.resetTurnTimer();
     }
+
+    await this.touchRegistry();
 
     // Handle scoring
     if ((this.state.phase as GameState['phase']) === 'scoring') {

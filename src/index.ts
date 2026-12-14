@@ -25,9 +25,19 @@ app.use('/*', async (c, next) => {
 
 app.use('/*', async (c, next) => {
   const allowed = new Set(parseAllowedOrigins(c.env?.ALLOWED_ORIGINS));
-  const denied = originCheckFor(c.req.method, c.req.header('Origin'), allowed);
+  const isUpgrade = c.req.header('Upgrade')?.toLowerCase() === 'websocket';
+  const denied = originCheckFor(c.req.method, c.req.header('Origin'), allowed, isUpgrade);
   if (denied) return denied;
   await next();
+});
+
+// Malformed JSON bodies are a client error (400), not a server crash (500).
+app.onError((err, c) => {
+  if (err instanceof SyntaxError) {
+    return c.json({ error: 'VALIDATION', message: 'Invalid JSON body' }, 400);
+  }
+  console.error('Unhandled error:', err);
+  return c.json({ error: 'INTERNAL', message: 'Internal server error' }, 500);
 });
 
 app.get('/health', (c) => c.json({ ok: true }));

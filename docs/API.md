@@ -74,8 +74,19 @@ Only two actions pass the Worker proxy: `ws` and `state`. Both require auth + ro
 ### WebSocket: `/:CODE/ws`
 
 Identity from session cookie only — **never** `?userId=` (ignored/stripped if present).
-Close `4001` = kicked, `4000` = left. Server messages: `{ t: 'state', state }`, `{ t: 'error', message }`, `{ t: 'pong' }`, `{ t: 'kicked', reason }`.
+Close `4001` = kicked, `4000` = left. Server messages: `{ t: 'state', state }`, `{ t: 'error', message }`, `{ t: 'pong' }`, `{ t: 'kicked', reason }`, `{ t: 'peek-result', playerId, cardIndex, card }`.
+
+`peek-result` is sent **only to the player who resolved a peek effect** (`peek-own` for 7/8, `spy-opponent` for 9/10). `card` is the real card (`faceUp: true`); the broadcast `state` keeps that card masked. `playerId` + `cardIndex` say whose card it is. Clients should show it briefly; it is not repeated on reconnect.
+Unknown `t` values may be added later — clients should ignore them.
 On upgrade (reconnect) the server immediately sends a current `{ t: 'state', state }` snapshot — clients must handle it.
+
+Turn actions (`draw-*`, `discard`, `swap`, `call-kaboo`, effects) are rejected with an `error` frame outside the `playing` phase; `snap` too.
+
+Timers (turn length = `settings.turnTimer` seconds, default 30):
+- Initial look ends after `max(60s, 2 × turnTimer)`; anyone not ready is marked ready and play starts.
+- Each new turn gets a full timer. When it runs out the server auto-passes: draws from the deck and discards it **without** its effect (or discards a held card / returns a card taken from the discard pile).
+- A pending card effect gets one extra turn-length to resolve, then it is skipped and the turn ends.
+- Timers pause while no player has a socket open, and resume when someone reconnects.
 
 Game actions via WS only (not REST): `initial-peek {cardIndex}`, `ready`, `draw-deck`, `draw-discard`, `discard`, `swap {cardIndex}`, `call-kaboo`, `snap {cardIndex}`, `peek-own {cardIndex}`, `spy-opponent {targetPlayerId, cardIndex}`, `swap-any {card1, card2}`, `ping` → `pong`.
 

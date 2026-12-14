@@ -22,11 +22,15 @@ function sessionCookie(token: string): string {
 
 // Register
 authRouter.post('/auth/register', async (c) => {
-  const { email, password, username } = await c.req.json<{ email?: string; password?: string; username?: string }>();
+  const { email, password, username } = (await c.req.json<{ email?: unknown; password?: unknown; username?: unknown } | null>()) ?? {};
 
-  if (!email || !email.includes('@') || !password || password.length < 6) {
+  if (typeof email !== 'string' || !email.includes('@') || typeof password !== 'string' || password.length < 6) {
     return c.json({ error: 'VALIDATION', message: 'Email and password (min 6) required' }, 400);
   }
+  if (username !== undefined && username !== null && typeof username !== 'string') {
+    return c.json({ error: 'VALIDATION', message: 'username must be a string' }, 400);
+  }
+  const displayName = (typeof username === 'string' ? username.trim().slice(0, 32) : '') || email.split('@')[0];
 
   // Registration spam ceiling per IP
   const limited = checkRate(`register ${clientIp(c)}`, { windowMs: 15 * 60_000, max: 20 });
@@ -47,7 +51,7 @@ authRouter.post('/auth/register', async (c) => {
 
   await c.env.KABOO_DB.batch([
     c.env.KABOO_DB.prepare('INSERT INTO users (id, email, pw_hash, pw_salt, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, email.toLowerCase(), hash, salt, now),
-    c.env.KABOO_DB.prepare('INSERT INTO profiles (id, display_name, games_played, wins, best_score) VALUES (?, ?, 0, 0, NULL)').bind(id, username?.slice(0, 32) ?? email.split('@')[0]),
+    c.env.KABOO_DB.prepare('INSERT INTO profiles (id, display_name, games_played, wins, best_score) VALUES (?, ?, 0, 0, NULL)').bind(id, displayName),
   ]);
 
   const token = await createSession(id, c.env.KABOO_DB);
@@ -61,9 +65,9 @@ authRouter.post('/auth/register', async (c) => {
 
 // Login
 authRouter.post('/auth/session', async (c) => {
-  const { email, password } = await c.req.json<{ email?: string; password?: string }>();
+  const { email, password } = (await c.req.json<{ email?: unknown; password?: unknown } | null>()) ?? {};
 
-  if (!email || !password) {
+  if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
     return c.json({ error: 'VALIDATION', message: 'Email and password required' }, 400);
   }
 

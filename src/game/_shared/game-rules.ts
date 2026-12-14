@@ -133,7 +133,9 @@ export const drawFromDeck = (state: GameState, userId: string): GameState => {
   if (state.turnPhase !== 'draw') throw new Error('Cannot draw in this phase');
 
   if (state.deck.length === 0) {
-    state.kabooCallerId = 'SYSTEM';
+    // Deck exhausted: the round ends now. Keep a real Kaboo caller if there
+    // is one, so their penalty/bonus is still scored correctly.
+    if (!state.kabooCallerId) state.kabooCallerId = 'SYSTEM';
     state.turnsLeftAfterKaboo = 0;
     return endTurn(state);
   }
@@ -276,6 +278,9 @@ export const resolveEffect = (
 };
 
 export const snapCard = (state: GameState, userId: string, cardIndex: number): GameState => {
+  // Snapping only makes sense while cards are in play. Allowing it during
+  // initial_look or after scoring let players mutate a finished game.
+  if (state.phase !== 'playing') throw new Error('Cannot snap now');
   if (state.discardPile.length === 0) throw new Error('No discard pile to snap to');
 
   const topDiscard = state.discardPile[state.discardPile.length - 1];
@@ -352,7 +357,10 @@ export const calculateScores = (state: GameState): GameState => {
     }
   }
 
-  if (state.kabooCallerId) {
+  if (state.kabooCallerId === 'SYSTEM') {
+    // Deck ran out: nobody called Kaboo, so there is no caller penalty.
+    state.lastAction = 'Deck empty - round over';
+  } else if (state.kabooCallerId && scores[state.kabooCallerId] !== undefined) {
     const callerScore = scores[state.kabooCallerId];
     if (callerScore > minScore) {
       scores[state.kabooCallerId] += 20;
@@ -370,6 +378,25 @@ export const calculateScores = (state: GameState): GameState => {
   }
 
   return state;
+};
+
+/**
+ * Give up the current turn (turn timer ran out, or the active player left).
+ * A held card goes face-up onto the discard pile WITHOUT triggering its
+ * effect, any pending effect is dropped, and the turn advances normally so
+ * the Kaboo countdown still ticks.
+ */
+export const forfeitTurn = (state: GameState): GameState => {
+  if (state.drawnCard) {
+    const card = state.drawnCard;
+    card.faceUp = true;
+    delete card.source;
+    state.discardPile.push(card);
+    state.drawnCard = null;
+  }
+  state.pendingEffect = null;
+  state.lastAction = 'Turn timed out';
+  return endTurn(state);
 };
 
 const endTurn = (state: GameState): GameState => {
@@ -415,7 +442,24 @@ export const handleReadyToPlay = (state: GameState, userId: string): GameState =
   return state;
 };
 
+const IN_PLAY_ACTIONS = new Set<GameAction['type']>([
+  'DRAW_FROM_DECK',
+  'DRAW_FROM_DISCARD',
+  'DISCARD_DRAWN',
+  'SWAP_WITH_OWN',
+  'CALL_KABOO',
+  'PEEK_OWN',
+  'SPY_OPPONENT',
+  'SWAP_ANY',
+]);
+
 export const processMove = (state: GameState, action: GameAction, userId: string): { state: GameState; result?: any } => {
+  // Turn actions are only legal while the round is being played. Without
+  // this, the first player could draw during initial_look, and the current
+  // player could keep playing after scoring (re-scoring the round).
+  if (IN_PLAY_ACTIONS.has(action.type) && state.phase !== 'playing') {
+    throw new Error('Game is not in play');
+  }
   switch (action.type) {
     case 'START_GAME':
       throw new Error('Use start-game function');

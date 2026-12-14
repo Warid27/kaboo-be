@@ -98,6 +98,13 @@ describe('GameRoom DO', () => {
       });
     });
 
+    // The turn timer only runs during play and while someone is connected.
+    await runInDurableObject(stub, async (instance: GameRoom) => {
+      instance['state']!.phase = 'playing';
+    });
+    const ws = (await roomRequest(stub, '/ws?userId=p1', { headers: { Upgrade: 'websocket' } })).webSocket!;
+    ws.accept();
+
     const res1 = await roomRequest(stub, '/state?userId=p1');
     const body1 = await res1.json() as { state: any };
     const firstTurn = body1.state.currentTurnUserId;

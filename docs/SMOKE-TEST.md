@@ -8,8 +8,8 @@ Run through this checklist after deploying to production.
 - [ ] HTTPS valid on both domains (no cert warnings)
 
 ## Auth Flow
-- [ ] Register: POST `/auth/register` with new email → returns userId, sets cookie
-- [ ] Login: POST `/auth/session` → 204, cookie set
+- [ ] Register: POST `/auth/register` with new email → 201 `{ user: { id, email } }`, sets cookie
+- [ ] Login: POST `/auth/session` → 200 `{ user }`, cookie set
 - [ ] /auth/me returns user with valid cookie
 - [ ] /auth/me returns 401 with no/invalid cookie
 - [ ] Second login kicks old session (old cookie rejected)
@@ -33,7 +33,8 @@ Run through this checklist after deploying to production.
 
 ## Game Lifecycle
 - [ ] Full game: create → join → ready → start → play turns → end
-- [ ] Turn timer alarm fires → auto-random pass applied
+- [ ] Turn timer alarm fires → auto-pass (draw + discard, no effect); next player gets a full timer
+- [ ] Peek effect (7/8/9/10) → only the acting player receives `peek-result`
 - [ ] Room cleanup after game ends (alarm deletes storage)
 
 ## Offline Mode
