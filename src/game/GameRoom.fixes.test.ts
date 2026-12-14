@@ -62,7 +62,7 @@ async function startPlaying(code: string, mutate?: (s: GameState) => void) {
   return stub;
 }
 
-function readState(stub: DurableObjectStub): Promise<GameState> {
+function readState(stub: DurableObjectStub<GameRoom>): Promise<GameState> {
   return runInDurableObject(stub, async (instance: GameRoom) => {
     const raw = await instance['ctx'].storage.get<string>('gameState');
     return JSON.parse(raw!) as GameState;

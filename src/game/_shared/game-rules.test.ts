@@ -160,6 +160,7 @@ describe('Snap Logic', () => {
   it('matching rank snap removes card from hand', () => {
     const players = ['p1', 'p2'];
     let game = initializeGame(players, 'TEST', mockSettings);
+    game.phase = 'playing'; // snapping is only allowed during play
     game.discardPile = [{ id: 'd1', rank: '5', suit: 'hearts', value: 5, faceUp: true }];
     game.players['p1'].cards[0] = { id: 'c1', rank: '5', suit: 'spades', value: 5, faceUp: false };
     const initialHandSize = game.players['p1'].cards.length;
@@ -338,6 +339,7 @@ describe('SNAP', () => {
   it('failure penalty draws from deck, empty deck = no penalty', () => {
     const players = ['p1', 'p2'];
     let game = initializeGame(players, 'TEST', mockSettings);
+    game.phase = 'playing'; // snapping is only allowed during play
     game.discardPile = [{ id: 'd1', rank: '5', suit: 'hearts', value: 5, faceUp: true }];
     game.players['p1'].cards[0] = { id: 'c1', rank: '9', suit: 'spades', value: 9, faceUp: false } as any;
 
